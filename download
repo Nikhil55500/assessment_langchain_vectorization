@@ -1,0 +1,152 @@
+"""
+PDF Ingestion Pipeline using LangChain + LangGraph
+Loads a PDF, splits into chunks, embeds, and persists to a vector store.
+
+Usage:
+    python ingest.py --file document.pdf
+"""
+
+import argparse
+import os
+import sys
+from typing import List
+
+from langchain_community.document_loaders import PyPDFLoader
+from langchain.text_splitter import RecursiveCharacterTextSplitter
+from langchain_huggingface import HuggingFaceEmbeddings
+from langchain_community.vectorstores import Chroma
+from langchain.schema import Document
+
+# ── LangGraph imports ──────────────────────────────────────────────────────────
+from langgraph.graph import StateGraph, END
+from typing import TypedDict
+
+# ── Constants ─────────────────────────────────────────────────────────────────
+CHROMA_PERSIST_DIR = "./chroma_db"
+COLLECTION_NAME    = "pdf_chunks"
+CHUNK_SIZE         = 800
+CHUNK_OVERLAP      = 150
+EMBED_MODEL        = "sentence-transformers/all-MiniLM-L6-v2"
+
+
+# ── Graph State ───────────────────────────────────────────────────────────────
+class PipelineState(TypedDict):
+    file_path: str
+    documents: List[Document]
+    chunks:    List[Document]
+    vectorstore: object   # Chroma instance stored in state for confirmation
+
+
+# ── Node 1: load ──────────────────────────────────────────────────────────────
+def load_node(state: PipelineState) -> PipelineState:
+    """Load the PDF using PyPDFLoader (LangChain document loader)."""
+    print(f"\n[Node: load] Loading PDF → {state['file_path']}")
+    loader = PyPDFLoader(state["file_path"])
+    documents = loader.load()
+    print(f"[Node: load] Loaded {len(documents)} page(s).")
+    return {**state, "documents": documents}
+
+
+# ── Node 2: split ─────────────────────────────────────────────────────────────
+def split_node(state: PipelineState) -> PipelineState:
+    """
+    Split documents using RecursiveCharacterTextSplitter.
+    
+    Chunk size  = 800  tokens  → large enough to preserve sentence context and
+                                  answer factual questions; small enough for
+                                  precise retrieval.
+    Chunk overlap = 150 tokens → ~19 % overlap prevents context loss at chunk
+                                  boundaries without inflating storage much.
+    """
+    print(f"\n[Node: split] Splitting {len(state['documents'])} document(s) …")
+    splitter = RecursiveCharacterTextSplitter(
+        chunk_size=CHUNK_SIZE,
+        chunk_overlap=CHUNK_OVERLAP,
+        separators=["\n\n", "\n", ".", " ", ""],
+    )
+    chunks = splitter.split_documents(state["documents"])
+    print(f"[Node: split] Produced {len(chunks)} chunk(s).")
+    return {**state, "chunks": chunks}
+
+
+# ── Node 3: embed & store ─────────────────────────────────────────────────────
+def embed_node(state: PipelineState) -> PipelineState:
+    """
+    Embed chunks with HuggingFaceEmbeddings (all-MiniLM-L6-v2) and persist
+    them to ChromaDB.
+    
+    Embedding model choice: sentence-transformers/all-MiniLM-L6-v2
+      • Fully local / free — no API key needed.
+      • 384-dim vectors — compact and fast.
+      • Strong semantic similarity performance on retrieval benchmarks.
+    
+    Vector store choice: Chroma
+      • Native LangChain integration with built-in persistence.
+      • Runs entirely in-process — no external server required.
+      • Supports similarity_search_with_score() out of the box.
+    """
+    print(f"\n[Node: embed] Generating embeddings with '{EMBED_MODEL}' …")
+    embeddings = HuggingFaceEmbeddings(model_name=EMBED_MODEL)
+
+    print(f"[Node: store] Persisting {len(state['chunks'])} chunks to ChromaDB at '{CHROMA_PERSIST_DIR}' …")
+    vectorstore = Chroma.from_documents(
+        documents=state["chunks"],
+        embedding=embeddings,
+        persist_directory=CHROMA_PERSIST_DIR,
+        collection_name=COLLECTION_NAME,
+    )
+    print(f"[Node: store] ✅ Persisted successfully.")
+    return {**state, "vectorstore": vectorstore}
+
+
+# ── Build LangGraph ───────────────────────────────────────────────────────────
+def build_graph() -> StateGraph:
+    graph = StateGraph(PipelineState)
+
+    graph.add_node("load",  load_node)
+    graph.add_node("split", split_node)
+    graph.add_node("embed", embed_node)
+
+    graph.set_entry_point("load")
+    graph.add_edge("load",  "split")
+    graph.add_edge("split", "embed")
+    graph.add_edge("embed", END)
+
+    return graph.compile()
+
+
+# ── CLI ───────────────────────────────────────────────────────────────────────
+def main():
+    parser = argparse.ArgumentParser(description="PDF Vectorisation Ingestion Pipeline")
+    parser.add_argument("--file", required=True, help="Path to the PDF file to ingest")
+    args = parser.parse_args()
+
+    if not os.path.isfile(args.file):
+        print(f"❌  File not found: {args.file}")
+        sys.exit(1)
+
+    pipeline = build_graph()
+
+    # Print node list (LangGraph requirement)
+    print("\n── LangGraph Node List ─────────────────────────")
+    print("  Nodes : load → split → embed → END")
+    print("  Entry : load")
+    print("────────────────────────────────────────────────")
+
+    initial_state: PipelineState = {
+        "file_path":   args.file,
+        "documents":   [],
+        "chunks":      [],
+        "vectorstore": None,
+    }
+
+    final_state = pipeline.invoke(initial_state)
+
+    print(f"\n✅  Ingestion complete.")
+    print(f"    Pages loaded : {len(final_state['documents'])}")
+    print(f"    Chunks stored: {len(final_state['chunks'])}")
+    print(f"    Vector store : {CHROMA_PERSIST_DIR}  (collection: {COLLECTION_NAME})")
+
+
+if __name__ == "__main__":
+    main()
